@@ -117,6 +117,7 @@ type AudioCapture struct {
 	codec     AudioCodec
 	eldMu     sync.Mutex
 	eld       *eldEncoder
+	restart   func(context.Context) (*AudioCapture, error)
 }
 
 var audioTimestampFallbackWarning sync.Once
@@ -174,6 +175,12 @@ func audioCapturePipelineArgs(srcArgs []string, codec AudioCodec, timestamped bo
 	return append(args, "!", "fdsink", "fd=1", "sync=false", "async=false")
 }
 
+// Use the system pipeline clock for absolute RTP/NTP timestamps. A source
+// clock can pause or drift with a monitor sink and make every frame look late.
+func pulseMonitorSourceArgs(monitor string) []string {
+	return []string{"pulsesrc", "device=" + monitor, "provide-clock=false", "do-timestamp=true", "slave-method=re-timestamp", "buffer-time=200000", "latency-time=10000"}
+}
+
 // StartAudioCapture launches a pipeline that captures system audio (monitor source)
 // and feeds raw PCM into the encoder negotiated by SETUP. ALAC is built in;
 // AAC-ELD is available in builds made with -tags fdk_aac and libfdk-aac.
@@ -197,7 +204,7 @@ func StartAudioCapture(ctx context.Context, testTone bool, codec AudioCodec) (*A
 			cancel()
 			return nil, fmt.Errorf("no PulseAudio monitor source found")
 		}
-		srcArgs = []string{"pulsesrc", fmt.Sprintf("device=%s", monitor)}
+		srcArgs = pulseMonitorSourceArgs(monitor)
 		dbg("[AUDIO] using pulsesrc device=%s", monitor)
 	} else if exec.Command("gst-inspect-1.0", "pipewiresrc").Run() == nil {
 		srcArgs = []string{"pipewiresrc"}
@@ -211,6 +218,9 @@ func StartAudioCapture(ctx context.Context, testTone bool, codec AudioCodec) (*A
 		cancel: cancel,
 		waitCh: make(chan struct{}),
 		codec:  codec,
+	}
+	ac.restart = func(nextCtx context.Context) (*AudioCapture, error) {
+		return StartAudioCapture(nextCtx, testTone, codec)
 	}
 	if codec == AudioCodecAACELD {
 		var err error
@@ -1276,6 +1286,13 @@ videoReady:
 	framePTS := firstFramePosition.PTS
 	frameRTP := firstFrameRTP
 	staleFrames := 0
+	activeCapture := capture
+	var lastCaptureRestart time.Time
+	defer func() {
+		if activeCapture != capture {
+			activeCapture.Stop()
+		}
+	}()
 
 	for {
 		select {
@@ -1289,7 +1306,7 @@ videoReady:
 		if usingFirstFrame {
 			useFirstFrame = false
 		} else {
-			n, framePosition, err = capture.readFramePositionWithMute(frameBuf, s.audioMuted.Load)
+			n, framePosition, err = activeCapture.readFramePositionWithMute(frameBuf, s.audioMuted.Load)
 			if err != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
@@ -1312,6 +1329,23 @@ videoReady:
 			if staleFrames == 1 || staleFrames%100 == 0 {
 				dbg("[AUDIO] dropping stale source frame %v old (latency=%v, dropped=%d)",
 					time.Since(framePTS), audioLatencyDuration(audioStream.latencySamples), staleFrames)
+			}
+			// A short backlog can be drained, but a source clock which stays
+			// behind the playout deadline would otherwise discard forever.
+			// Restart only PCM capture, retaining the video session and audio
+			// transport. Rate-limit retries if the sound server remains unhealthy.
+			if staleFrames >= maximumInitialCatchupFrames && activeCapture.restart != nil &&
+				(lastCaptureRestart.IsZero() || time.Since(lastCaptureRestart) >= 5*time.Second) {
+				log.Printf("[AUDIO] restarting stalled PCM capture after %d stale frames (source age %v)", staleFrames, time.Since(framePTS))
+				restart := activeCapture.restart
+				activeCapture.Stop()
+				fresh, restartErr := restart(ctx)
+				if restartErr != nil {
+					return fmt.Errorf("restart stale audio capture: %w", restartErr)
+				}
+				activeCapture = fresh
+				lastCaptureRestart = time.Now()
+				staleFrames = 0
 			}
 			continue
 		}
